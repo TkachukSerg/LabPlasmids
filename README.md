@@ -30,10 +30,10 @@ Lab Plasmids is a desktop application for keeping a laboratory's plasmid collect
 ### Prerequisites
 
 - A Go toolchain as declared in `go.mod` (currently `go 1.24`); the dependencies require no newer toolchain (at most Go 1.22).
-- On Linux, Fyne builds with CGO and needs gcc plus the native X11/OpenGL development libraries:
+- On Linux, Fyne builds with CGO and needs gcc plus the native OpenGL development libraries. The GLFW bundled with Fyne compiles both its X11 and Wayland backends by default, so the native development libraries for both backends are required:
 
   ```bash
-  sudo apt-get install -y libgl1-mesa-dev xorg-dev
+  sudo apt-get install -y libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev
   ```
 
 - The repository's CI (`.github/workflows/ci.yml`) verifies the Linux build and tests only. Builds on other platforms rely on Fyne's and Go's own platform support and are not verified by this repository.

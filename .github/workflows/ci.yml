@@ -21,9 +21,13 @@ jobs:
           go-version-file: go.mod
 
       - name: Install Fyne Linux native dependencies
+        # The GLFW version bundled with Fyne compiles both its X11 and
+        # Wayland backends by default, so the Wayland client and XKB
+        # development headers are required too; without them a fresh
+        # Ubuntu runner fails on the missing wayland-client-core.h.
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev xorg-dev
+          sudo apt-get install -y libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev
 
       - name: Run tests
         run: go test ./...
