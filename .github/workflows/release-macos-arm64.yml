@@ -1,0 +1,392 @@
+# On-demand macOS ARM64 (Apple Silicon) release build.
+#
+# Dispatch this workflow with an optional immutable release tag (default
+# v0.2.0). It checks the tag out into source/, compiles only that tagged
+# public source on a GitHub-hosted Apple Silicon runner, verifies the
+# resulting Mach-O binary, packages a simple .app bundle together with the
+# application LICENSE, a licenses/ folder with the verbatim license and
+# notice files of every linked module (Go standard library, the nested GLFW
+# license, and Fyne's embedded font licenses included), run instructions,
+# and the optional fictional demo database, then uploads
+# lab-plasmids-<version>-macos-arm64.zip and SHA256SUMS-macos-arm64 as
+# workflow artifacts.
+#
+# This workflow never creates or updates a GitHub release; publishing the
+# uploaded artifacts is a separate manual step.
+#
+# The workflow definition lives on the default branch and may be newer than
+# the tag it builds; all packaging logic is inline here so nothing depends
+# on helper scripts existing in the (possibly older) tagged tree. Only the
+# tagged public source under source/ is compiled; no other files are read.
+#
+# Signing policy: the app bundle is ad hoc signed (codesign --sign -) after
+# all bundle modifications and checked with codesign --verify --strict.
+# There is no Apple Developer ID identity and no notarization; the run
+# instructions explain the Gatekeeper "Open Anyway" flow.
+name: macOS ARM64 release build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Immutable release tag to build (semver, e.g. v0.2.0)
+        required: false
+        default: v0.2.0
+        type: string
+
+permissions:
+  contents: read
+
+# The release version reaches shell steps only through environment
+# variables, never through ${{ ... }} interpolation inside run scripts.
+env:
+  RELEASE_VERSION: ${{ inputs.version || 'v0.2.0' }}
+
+jobs:
+  macos-arm64:
+    name: Build and package macOS arm64
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Validate release version and derive package names
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$RELEASE_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Invalid release version '${RELEASE_VERSION}'; expected an immutable semver tag like v0.2.0"
+            exit 1
+          fi
+          if ! git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${RELEASE_VERSION}" >/dev/null; then
+            echo "::error::Tag ${RELEASE_VERSION} does not exist in ${GITHUB_REPOSITORY}"
+            exit 1
+          fi
+          version_no_v="${RELEASE_VERSION#v}"
+          {
+            echo "VERSION_NO_V=${version_no_v}"
+            echo "STAGE_DIR=${RUNNER_TEMP}/stage/lab-plasmids-${RELEASE_VERSION}-macos-arm64"
+            echo "ZIP_NAME=lab-plasmids-${RELEASE_VERSION}-macos-arm64.zip"
+            echo "SUMS_NAME=SHA256SUMS-macos-arm64"
+          } >> "$GITHUB_ENV"
+          echo "Building immutable release ${RELEASE_VERSION} (package version ${version_no_v})"
+
+      - name: Checkout tagged source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_VERSION }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: source/go.mod
+          cache-dependency-path: source/go.sum
+
+      - name: Verify runner and Go target architecture
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "arm64"
+          test "$(go env GOOS)" = "darwin"
+          test "$(go env GOARCH)" = "arm64"
+          go version
+
+      - name: Run native tests
+        working-directory: source
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          set -euo pipefail
+          go test -count=1 ./...
+
+      - name: Build binary
+        working-directory: source
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/dist"
+          go build -trimpath -o "${RUNNER_TEMP}/dist/lab-plasmids" ./cmd/lab-plasmids
+
+      - name: Verify Mach-O architecture and minimum OS version
+        run: |
+          set -euo pipefail
+          bin="${RUNNER_TEMP}/dist/lab-plasmids"
+          file "${bin}"
+          archs="$(lipo -archs "${bin}")"
+          if [ "${archs}" != "arm64" ]; then
+            echo "::error::Expected an arm64 binary, lipo reports '${archs}'"
+            exit 1
+          fi
+          file_out="$(file "${bin}")"
+          case "${file_out}" in
+            *Mach-O*arm64*) ;;
+            *) echo "::error::file(1) does not report a Mach-O arm64 binary: ${file_out}"; exit 1 ;;
+          esac
+          # The awk filter consumes the whole otool stream (no early exit) so
+          # the pipeline cannot die on SIGPIPE under pipefail.
+          minos="$(otool -l "${bin}" | awk '/cmd LC_BUILD_VERSION/{found=1} found && /minos/ && !seen {print $2; seen=1}')"
+          case "${minos}" in
+            ''|*[!0-9.]*) echo "::error::Could not read a valid minos version from LC_BUILD_VERSION (got '${minos}')"; exit 1 ;;
+          esac
+          echo "MIN_OS_VERSION=${minos}" >> "$GITHUB_ENV"
+          echo "Mach-O minimum macOS deployment target: ${minos}"
+          # Informational only: the Go linker ad hoc signs darwin/arm64
+          # binaries. This build uses no Apple Developer ID identity and is
+          # not notarized.
+          codesign -dvv "${bin}" 2>&1 || true
+
+      - name: Package .app bundle
+        run: |
+          set -euo pipefail
+          app="${STAGE_DIR}/Lab Plasmids.app"
+          mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Resources" "${STAGE_DIR}/demo"
+          cp "${RUNNER_TEMP}/dist/lab-plasmids" "${app}/Contents/MacOS/lab-plasmids"
+          chmod 0755 "${app}/Contents/MacOS/lab-plasmids"
+          cp "${GITHUB_WORKSPACE}/source/LICENSE" "${STAGE_DIR}/LICENSE"
+          cp "${GITHUB_WORKSPACE}/source/examples/lab-plasmids-demo.db" "${STAGE_DIR}/demo/lab-plasmids-demo.db"
+          # App icon: convert the committed public Icon.png with the native
+          # sips/iconutil tools when possible. A missing or broken icon is a
+          # warning, not a build failure.
+          have_icon=0
+          iconset="${RUNNER_TEMP}/AppIcon.iconset"
+          if [ -f "${GITHUB_WORKSPACE}/source/Icon.png" ]; then
+            mkdir -p "${iconset}"
+            icon_ok=1
+            for spec in "16 icon_16x16" "32 icon_16x16@2x" "32 icon_32x32" "64 icon_32x32@2x" "128 icon_128x128" "256 icon_128x128@2x" "256 icon_256x256" "512 icon_256x256@2x" "512 icon_512x512"; do
+              size="${spec%% *}"
+              name="${spec#* }"
+              sips -z "${size}" "${size}" "${GITHUB_WORKSPACE}/source/Icon.png" --out "${iconset}/${name}.png" >/dev/null 2>&1 || icon_ok=0
+            done
+            if [ "${icon_ok}" = "1" ] && iconutil -c icns "${iconset}" -o "${app}/Contents/Resources/AppIcon.icns" >/dev/null 2>&1; then
+              have_icon=1
+            else
+              echo "::warning::App icon conversion failed; packaging without a custom icon"
+            fi
+          else
+            echo "::warning::source/Icon.png not found; packaging without a custom icon"
+          fi
+          if [ "${have_icon}" = "1" ]; then
+            icon_plist='	<key>CFBundleIconFile</key>
+          	<string>AppIcon</string>'
+          else
+            icon_plist=''
+          fi
+          cat > "${app}/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleName</key>
+          	<string>Lab Plasmids</string>
+          	<key>CFBundleDisplayName</key>
+          	<string>Lab Plasmids</string>
+          	<key>CFBundleIdentifier</key>
+          	<string>io.github.tkachukserg.lab-plasmids</string>
+          	<key>CFBundleExecutable</key>
+          	<string>lab-plasmids</string>
+          	<key>CFBundlePackageType</key>
+          	<string>APPL</string>
+          	<key>CFBundleInfoDictionaryVersion</key>
+          	<string>6.0</string>
+          	<key>CFBundleShortVersionString</key>
+          	<string>${VERSION_NO_V}</string>
+          	<key>CFBundleVersion</key>
+          	<string>${VERSION_NO_V}</string>
+          	<key>LSMinimumSystemVersion</key>
+          	<string>${MIN_OS_VERSION}</string>
+          	<key>LSApplicationCategoryType</key>
+          	<string>public.app-category.productivity</string>
+          	<key>NSHighResolutionCapable</key>
+          	<true/>
+          	<key>NSHumanReadableCopyright</key>
+          	<string>Copyright (c) 2026 Sergey Tkachuk</string>
+          ${icon_plist}
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "${app}/Contents/Info.plist"
+
+      - name: Ad hoc sign the app bundle
+        run: |
+          set -euo pipefail
+          app="${STAGE_DIR}/Lab Plasmids.app"
+          # Sign only after every bundle modification (executable, icon,
+          # Info.plist). Ad hoc signature only: no Apple Developer ID
+          # identity and no notarization.
+          codesign --force --sign - "${app}"
+          codesign --verify --strict --verbose=2 "${app}"
+
+      - name: Smoke test packaged --help
+        run: |
+          set -euo pipefail
+          bin="${STAGE_DIR}/Lab Plasmids.app/Contents/MacOS/lab-plasmids"
+          test -x "${bin}"
+          smoke_home="$(mktemp -d)"
+          help_out="$(HOME="${smoke_home}" XDG_CONFIG_HOME="${smoke_home}/config" "${bin}" --help)"
+          printf '%s\n' "${help_out}"
+          printf '%s\n' "${help_out}" | grep -q 'Usage: lab-plasmids'
+          printf '%s\n' "${help_out}" | grep -q -- '--db'
+          # --help must not create the default database directory. On macOS
+          # os.UserConfigDir resolves under HOME, which the smoke test
+          # redirects into the temporary directory.
+          test ! -e "${smoke_home}/Library/Application Support/lab-plasmids"
+          rm -rf "${smoke_home}"
+
+      - name: Collect third-party license files
+        working-directory: source
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          set -euo pipefail
+          lic="$STAGE_DIR/licenses"
+          mkdir -p "$lic/go-standard-library"
+          cp "$(go env GOROOT)/LICENSE" "$(go env GOROOT)/PATENTS" "$lic/go-standard-library/"
+          # Every Go module linked into the binary on this platform (CGO
+          # build): copy its license/notice files verbatim under
+          # licenses/<module-path>/ with the module's own file names. The
+          # main module itself is skipped; the application's LICENSE is
+          # packaged separately at the archive root.
+          mods="$RUNNER_TEMP/deps-modules.txt"
+          go list -deps -f '{{with .Module}}{{.Path}}|{{.Version}}|{{.Dir}}{{println}}{{end}}' ./cmd/lab-plasmids | sort -u > "$mods"
+          srcdir="$(go list -m -f '{{.Dir}}')"
+          while IFS='|' read -r mpath mver mdir; do
+            [ -n "$mdir" ] || continue
+            if [ "$mdir" = "$srcdir" ]; then
+              continue
+            fi
+            dest="$lic/$mpath"
+            mkdir -p "$dest"
+            find "$mdir" -maxdepth 1 -type f \
+              \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' \
+                 -o -iname 'PATENTS*' -o -iname 'COPYRIGHT*' \) \
+              -exec cp {} "$dest/" \;
+            if [ -z "$(ls -A "$dest")" ]; then
+              rmdir "$dest"
+              echo "::warning::No top-level license or notice file found for ${mpath}"
+            fi
+          done < "$mods"
+          # Fyne embeds font files in the binary; ship their license texts
+          # next to the fyne module license under theme-font/, matching the
+          # layout of the Linux release.
+          fyne_dir="$(awk -F'|' '$1 == "fyne.io/fyne/v2" {print $3}' "$mods")"
+          if [ -z "$fyne_dir" ]; then
+            echo "::error::fyne.io/fyne/v2 is not among the linked modules"
+            exit 1
+          fi
+          mkdir -p "$lic/fyne.io/fyne/v2/theme-font"
+          cp "$fyne_dir"/theme/font/LICENSE*.txt "$lic/fyne.io/fyne/v2/theme-font/"
+          # The vendored GLFW C sources carry their own nested license; ship
+          # it next to the go-gl binding license, as in the Linux release.
+          glfw_dir="$(awk -F'|' '$1 == "github.com/go-gl/glfw/v3.4/glfw" {print $3}' "$mods")"
+          if [ -z "$glfw_dir" ]; then
+            echo "::error::github.com/go-gl/glfw/v3.4/glfw is not among the linked modules"
+            exit 1
+          fi
+          cp "$glfw_dir/glfw/LICENSE.md" "$lic/github.com/go-gl/glfw/v3.4/glfw/LICENSE-upstream.md"
+          find "$lic" -type f | wc -l
+
+      - name: Write run instructions
+        run: |
+          set -euo pipefail
+          cat > "${STAGE_DIR}/RUN-INSTRUCTIONS.txt" <<INSTRUCTIONS
+          Lab Plasmids ${RELEASE_VERSION} for macOS (Apple Silicon)
+          Repository: ${GITHUB_REPOSITORY} (built from the immutable tag ${RELEASE_VERSION})
+
+          Contents of this archive
+            Lab Plasmids.app            the application (arm64 only)
+            LICENSE                     MIT license of the application code
+            RUN-INSTRUCTIONS.txt        this file
+            licenses/                   verbatim license and notice files
+                                        collected at build time; see
+                                        "Third-party notices" below
+            demo/lab-plasmids-demo.db   optional fictional demo database
+
+          Requirements
+            macOS ${MIN_OS_VERSION} or later (the minimum version recorded in
+            the binary's Mach-O deployment metadata), Apple Silicon (arm64).
+
+          First launch
+            The app bundle carries an ad hoc code signature: it is not signed
+            with an Apple Developer ID certificate and is not notarized.
+            Download the archive only from this project's official GitHub
+            releases page. If macOS still refuses to open the app on first
+            launch, open System Settings > Privacy & Security and use the
+            "Open Anyway" button for "Lab Plasmids" (where available), or
+            Control-click (right-click) the app and choose "Open".
+
+          Running
+            Double-click "Lab Plasmids.app", or run the executable directly:
+                "Lab Plasmids.app/Contents/MacOS/lab-plasmids"
+            Command line usage:
+                lab-plasmids --db PATH
+            Without --db the application stores its database in
+                ~/Library/Application Support/lab-plasmids/plasmids.db
+
+          Demo database (optional, fictional)
+            demo/lab-plasmids-demo.db contains ten fully fictional
+            fairy-tale records for a quick look at the interface. It contains
+            no real people, institutions, genes, vectors, DNA sequences, or
+            attachments. To try it without touching a real database, copy it
+            somewhere writable and pass it with --db, for example:
+                cp demo/lab-plasmids-demo.db ~/Desktop/demo.db
+                "Lab Plasmids.app/Contents/MacOS/lab-plasmids" --db ~/Desktop/demo.db
+
+          Third-party notices
+            The licenses/ folder holds the notices distributed with the
+            binary, collected verbatim from the build tree:
+              - one subfolder per Go module linked into the binary, with
+                that module's own LICENSE, COPYING, NOTICE, PATENTS, or
+                COPYRIGHT files under licenses/<module-path>/,
+              - licenses/go-standard-library/ with the Go standard library
+                LICENSE and PATENTS files,
+              - licenses/github.com/go-gl/glfw/v3.4/glfw/LICENSE-upstream.md,
+                the nested GLFW license for the vendored GLFW C sources
+                compiled into the binary,
+              - licenses/fyne.io/fyne/v2/theme-font/ with the license texts
+                for the font files Fyne embeds in the binary: Noto Sans and
+                Inter under the SIL Open Font License, DejaVu Sans Mono
+                Powerline under the Bitstream Vera/DejaVu license, and the
+                Adobe EmojiOne Color font under the MIT license.
+            The application code itself is MIT licensed (LICENSE). The
+            decorative artwork shown in the Help -> About dialog
+            ("Glowing DNA Treasure Chest.png") is not covered by the MIT
+            license of the application code; per the repository README it
+            remains subject to the terms of its copyright holder.
+
+          External DNA viewer (not bundled)
+            DNA attachment files open in the separate read-only viewer
+            PlasmidViewer_3, which is not part of this archive and is not
+            installed by it. Build it separately from
+            https://github.com/TkachukSerg/PlasmidViewer_3 if needed.
+
+          Verifying the download
+            In the directory containing the zip and the checksum file:
+                shasum -a 256 -c SHA256SUMS-macos-arm64
+          INSTRUCTIONS
+          cat "${STAGE_DIR}/RUN-INSTRUCTIONS.txt"
+
+      - name: Create zip archive and checksums
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          rm -f "${ZIP_NAME}" "${SUMS_NAME}"
+          ditto -c -k --sequesterRsrc --keepParent "${STAGE_DIR}" "${ZIP_NAME}"
+          test -s "${ZIP_NAME}"
+          # Round-trip check: extract the archive and confirm the bundle and
+          # its executable survived packing.
+          verify_dir="$(mktemp -d)"
+          ditto -x -k "${ZIP_NAME}" "${verify_dir}"
+          test -x "${verify_dir}/lab-plasmids-${RELEASE_VERSION}-macos-arm64/Lab Plasmids.app/Contents/MacOS/lab-plasmids"
+          rm -rf "${verify_dir}"
+          shasum -a 256 "${ZIP_NAME}" > "${SUMS_NAME}"
+          cat "${SUMS_NAME}"
+          ls -l "${ZIP_NAME}" "${SUMS_NAME}"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab-plasmids-${{ env.RELEASE_VERSION }}-macos-arm64
+          path: |
+            ${{ runner.temp }}/${{ env.ZIP_NAME }}
+            ${{ runner.temp }}/${{ env.SUMS_NAME }}
+          if-no-files-found: error
