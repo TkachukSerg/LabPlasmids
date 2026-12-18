@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-build-cli:
+    name: Test, build, and CLI smoke check (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          # Uses the Go version declared in go.mod; dependencies require at
+          # most Go 1.22, so the declared minimum is authoritative.
+          go-version-file: go.mod
+
+      - name: Install Fyne Linux native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev xorg-dev
+
+      - name: Run tests
+        run: go test ./...
+
+      - name: Build executable
+        run: go build -o lab-plasmids ./cmd/lab-plasmids
+
+      - name: Verify CLI help works headless
+        run: |
+          help_output="$(./lab-plasmids --help)"
+          echo "$help_output"
+          printf '%s\n' "$help_output" | grep -q -- '--db'
+          # --help must not create the default database directory.
+          test ! -e "$HOME/.config/lab-plasmids"
