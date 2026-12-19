@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -45,7 +46,9 @@ func TestBackupRestoreIncludesWALLedgerAndELN(t *testing.T) {
 	if err != nil || wal.Size() == 0 {
 		t.Fatalf("test requires uncheckpointed WAL: %v", err)
 	}
-	snapshot := filepath.Join(dir, "backup ?#.db")
+	// '?' is not representable in Windows file names; '#' and the space
+	// carry the URI-hostile characters that matter here.
+	snapshot := filepath.Join(dir, "backup #1.db")
 	if err := st.BackupContext(context.Background(), snapshot); err != nil {
 		t.Fatal(err)
 	}
@@ -390,5 +393,22 @@ func TestBackupAndRestoreRejectCurrentDatabase(t *testing.T) {
 	}
 	if p := loadOne(t, st, id); p.Stock != 5 {
 		t.Fatalf("working database changed: %+v", p)
+	}
+}
+
+func TestSyncSnapshotDirectoryPolicy(t *testing.T) {
+	// Every backup publishes through this step. On Windows directory
+	// flushing is unsupported (FlushFileBuffers fails on a directory
+	// handle), so the step is a documented no-op there; elsewhere the
+	// directory must really be opened and synced, and a missing directory
+	// must be reported.
+	if err := syncSnapshotDirectory(t.TempDir()); err != nil {
+		t.Fatalf("syncSnapshotDirectory() error = %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if err := syncSnapshotDirectory(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("missing directory accepted")
 	}
 }

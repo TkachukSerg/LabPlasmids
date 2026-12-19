@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -13,22 +14,72 @@ import (
 	plasmids "lab-plasmids/internal/plasmids"
 )
 
-// fakeViewerScript writes a minimal executable that records its argv and
-// lingers briefly, standing in for the real plasmidviewer binary.
-func fakeViewerScript(t *testing.T, argvFile string, linger time.Duration) string {
-	t.Helper()
-	script := filepath.Join(t.TempDir(), "plasmidviewer")
-	body := "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\" > '" + argvFile + "'\nsleep " + fmt.Sprintf("%.3f", linger.Seconds()) + "\n"
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
-		t.Fatalf("write fake viewer script: %v", err)
+// Fake-viewer process protocol: the current test binary doubles as the
+// external plasmidviewer stand-in. When launched as a child with
+// fakeViewerModeEnv set, TestMain routes it into runFakeViewer instead of
+// running tests, so the fake is a real executable on every platform (a
+// shell-script fake cannot run on Windows).
+const (
+	fakeViewerModeEnv    = "LAB_PLASMIDS_TEST_FAKE_VIEWER"
+	fakeViewerArgvEnv    = "LAB_PLASMIDS_TEST_FAKE_VIEWER_ARGV_FILE"
+	fakeViewerLingerEnv  = "LAB_PLASMIDS_TEST_FAKE_VIEWER_LINGER"
+	fakeViewerFailEnv    = "LAB_PLASMIDS_TEST_FAKE_VIEWER_FAIL"
+	fakeViewerStderrEnv  = "LAB_PLASMIDS_TEST_FAKE_VIEWER_STDERR"
+	fakeViewerExitCode   = 3
+	fakeViewerParseError = "plasmid file parse error"
+)
+
+func TestMain(m *testing.M) {
+	if os.Getenv(fakeViewerModeEnv) == "1" {
+		runFakeViewer()
+		return
 	}
-	return script
+	os.Exit(m.Run())
+}
+
+// runFakeViewer records its argv, optionally lingers so duplicate-session
+// logic can be observed, and exits with the configured status. It never
+// reads the plasmid file it is pointed at; tests pass dummy paths only.
+func runFakeViewer() {
+	if argvFile := os.Getenv(fakeViewerArgvEnv); argvFile != "" {
+		argv := append([]string{os.Args[0]}, os.Args[1:]...)
+		if err := os.WriteFile(argvFile, []byte(strings.Join(argv, "\n")+"\n"), 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
+	if os.Getenv(fakeViewerFailEnv) == "1" {
+		if msg := os.Getenv(fakeViewerStderrEnv); msg != "" {
+			fmt.Fprintln(os.Stderr, msg)
+		}
+		os.Exit(fakeViewerExitCode)
+	}
+	if linger := os.Getenv(fakeViewerLingerEnv); linger != "" {
+		if d, err := time.ParseDuration(linger); err == nil {
+			time.Sleep(d)
+		}
+	}
+	os.Exit(0)
+}
+
+// fakeViewerEnv configures the current test binary to act as the fake
+// viewer when started as a child process.
+func fakeViewerEnv(t *testing.T, argvFile string, linger time.Duration) {
+	t.Helper()
+	t.Setenv(fakeViewerModeEnv, "1")
+	if argvFile != "" {
+		t.Setenv(fakeViewerArgvEnv, argvFile)
+	}
+	if linger > 0 {
+		t.Setenv(fakeViewerLingerEnv, linger.String())
+	}
 }
 
 func TestResolveViewerBinaryPrefersEnvPath(t *testing.T) {
 	dir := t.TempDir()
 	envPath := filepath.Join(dir, "custom-viewer")
-	if err := os.WriteFile(envPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+	// Dummy content: resolution only stats the file, it never runs it.
+	if err := os.WriteFile(envPath, []byte("fake viewer stand-in"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	got, err := resolveViewerBinary(envPath, filepath.Join(dir, "app", "lab-plasmids"), func(string) (string, error) {
@@ -45,23 +96,30 @@ func TestResolveViewerBinaryPrefersEnvPath(t *testing.T) {
 
 func TestResolveViewerBinaryEnvMustBeExecutable(t *testing.T) {
 	plain := filepath.Join(t.TempDir(), "viewer.txt")
-	if err := os.WriteFile(plain, []byte("nope"), 0o644); err != nil {
+	if err := os.WriteFile(plain, []byte("not executable"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err := resolveViewerBinary(plain, "", func(string) (string, error) { return "", errors.New("not found") })
-	if err == nil || !strings.Contains(err.Error(), viewerEnvVar) {
+	notFound := func(string) (string, error) { return "", errors.New("not found") }
+	if runtime.GOOS == "windows" {
+		// Windows modes carry no execute bits, so any regular file is a
+		// valid target; a wrong one fails only at process start.
+		got, err := resolveViewerBinary(plain, "", notFound)
+		if err != nil || got != plain {
+			t.Fatalf("resolveViewerBinary() = %q, %v; want the regular file accepted", got, err)
+		}
+	} else if _, err := resolveViewerBinary(plain, "", notFound); err == nil || !strings.Contains(err.Error(), viewerEnvVar) {
 		t.Fatalf("resolveViewerBinary() error = %v, want %s complaint", err, viewerEnvVar)
 	}
-	_, err = resolveViewerBinary("/definitely/missing/viewer", "", func(string) (string, error) { return "", errors.New("not found") })
-	if err == nil {
+	missing := filepath.Join(t.TempDir(), "missing-viewer")
+	if _, err := resolveViewerBinary(missing, "", notFound); err == nil {
 		t.Fatal("missing env path accepted")
 	}
 }
 
 func TestResolveViewerBinarySiblingBeforePATH(t *testing.T) {
 	appDir := t.TempDir()
-	sibling := filepath.Join(appDir, viewerBinaryName)
-	if err := os.WriteFile(sibling, []byte("#!/bin/sh\n"), 0o755); err != nil {
+	sibling := filepath.Join(appDir, viewerBinaryFileName())
+	if err := os.WriteFile(sibling, []byte("fake viewer stand-in"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	got, err := resolveViewerBinary("", filepath.Join(appDir, "lab-plasmids"), func(string) (string, error) {
@@ -76,8 +134,8 @@ func TestResolveViewerBinarySiblingBeforePATH(t *testing.T) {
 	}
 
 	// Without the sibling, PATH is consulted.
-	other := filepath.Join(t.TempDir(), "plasmidviewer")
-	if err := os.WriteFile(other, []byte("#!/bin/sh\n"), 0o755); err != nil {
+	other := filepath.Join(t.TempDir(), viewerBinaryFileName())
+	if err := os.WriteFile(other, []byte("fake viewer stand-in"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	got, err = resolveViewerBinary("", filepath.Join(t.TempDir(), "lab-plasmids"), func(string) (string, error) {
@@ -100,8 +158,13 @@ func TestResolveViewerBinaryNotFound(t *testing.T) {
 
 func TestDNAViewerOpenPassesArgvAndBlocksDuplicates(t *testing.T) {
 	argvFile := filepath.Join(t.TempDir(), "argv.txt")
-	script := fakeViewerScript(t, argvFile, 300*time.Millisecond)
-	target := "/tmp/some opaque.gb"
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() error = %v", err)
+	}
+	fakeViewerEnv(t, argvFile, 300*time.Millisecond)
+	// Dummy path with a space; the fake viewer never reads it.
+	target := filepath.Join(t.TempDir(), "some opaque.gb")
 
 	tasks := newBackgroundTasks()
 	t.Cleanup(tasks.stopUI)
@@ -117,7 +180,7 @@ func TestDNAViewerOpenPassesArgvAndBlocksDuplicates(t *testing.T) {
 		},
 		envLookup: func(string) string { return "" },
 		selfExe:   func() string { return "" },
-		lookPath:  func(string) (string, error) { return script, nil },
+		lookPath:  func(string) (string, error) { return selfExe, nil },
 		start:     startViewerProcess,
 	}
 
@@ -143,9 +206,9 @@ func TestDNAViewerOpenPassesArgvAndBlocksDuplicates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fake viewer did not record argv: %v", err)
 	}
-	// The viewer is launched directly as [binary, "-file", filePath] without a
-	// shell; the fake script records $0 plus all arguments.
-	want := script + "\n-file\n" + target + "\n"
+	// The viewer is launched directly as [binary, "-file", filePath] without
+	// a shell; the fake records os.Args[0] plus all arguments.
+	want := selfExe + "\n-file\n" + target + "\n"
 	if string(argv) != want {
 		t.Fatalf("viewer argv = %q, want %q", argv, want)
 	}
@@ -168,11 +231,13 @@ func TestDNAViewerOpenReportsViewerFailure(t *testing.T) {
 	// A viewer that starts but then fails must surface its exit error (and a
 	// bounded stderr excerpt) through the exit callback instead of failing
 	// silently.
-	script := filepath.Join(t.TempDir(), "plasmidviewer")
-	body := "#!/bin/sh\necho 'plasmid file parse error' >&2\nexit 3\n"
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
-		t.Fatalf("write fake viewer script: %v", err)
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() error = %v", err)
 	}
+	t.Setenv(fakeViewerModeEnv, "1")
+	t.Setenv(fakeViewerFailEnv, "1")
+	t.Setenv(fakeViewerStderrEnv, fakeViewerParseError)
 
 	tasks := newBackgroundTasks()
 	t.Cleanup(tasks.stopUI)
@@ -186,10 +251,10 @@ func TestDNAViewerOpenReportsViewerFailure(t *testing.T) {
 		},
 		envLookup: func(string) string { return "" },
 		selfExe:   func() string { return "" },
-		lookPath:  func(string) (string, error) { return script, nil },
+		lookPath:  func(string) (string, error) { return selfExe, nil },
 		start:     startViewerProcess,
 	}
-	if err := v.open("/tmp/x.gb"); err != nil {
+	if err := v.open(filepath.Join(t.TempDir(), "x.gb")); err != nil {
 		t.Fatalf("open() error = %v", err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -207,10 +272,10 @@ func TestDNAViewerOpenReportsViewerFailure(t *testing.T) {
 		t.Fatal("failing viewer exit reported nil error")
 	}
 	msg := exitErr.Error()
-	if !strings.Contains(msg, "exit status 3") {
+	if !strings.Contains(msg, fmt.Sprintf("exit status %d", fakeViewerExitCode)) {
 		t.Fatalf("exit error %q missing exit status", msg)
 	}
-	if !strings.Contains(msg, "plasmid file parse error") {
+	if !strings.Contains(msg, fakeViewerParseError) {
 		t.Fatalf("exit error %q missing bounded stderr excerpt", msg)
 	}
 }

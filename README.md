@@ -276,8 +276,8 @@ go build ./cmd/plasmidviewer   # produces the plasmidviewer executable
 The application looks for the viewer in this order:
 
 1. the path from the `LAB_PLASMIDS_VIEWER` environment variable (explicit value);
-2. a `plasmidviewer` file in the directory next to the lab-plasmids executable;
-3. `plasmidviewer` in `PATH`.
+2. a `plasmidviewer` file in the directory next to the lab-plasmids executable (on Windows, `plasmidviewer.exe`);
+3. `plasmidviewer` in `PATH` (on Windows, under its `.exe` name).
 
 Each candidate must be an existing regular executable file. The viewer is launched directly via an argument list (`plasmidviewer -file <path>`), without a shell; only one viewer window can be open at a time. After the viewer window closes, focus returns to the main window; if the viewer exits with an error, the application shows a clear message with a short excerpt of its stderr (the excerpt is shown in the dialog only — it is never logged or stored).
 
@@ -307,7 +307,7 @@ The **Quick action** dropdown provides:
 
 Pick a folder and a new `.db` file name. Before publication, the snapshot is checked for SQLite integrity, foreign-key consistency, and the presence of the required columns; the result is a single file with no WAL dependency. Publication requires a local filesystem with hard-link support; if it is unavailable, the operation fails without replacing existing data.
 
-Both operations run in the background with a **Cancel** button. Cancellation is checked between copy chunks and validation steps; an in-flight SQLite call may finish with a short delay. The destination file is not created before a successful publication. After publication the destination directory is synchronized; if the durability confirmation or cleanup fails, the UI reports the already-created snapshot path together with a warning. Choose a local directory where no other process creates SQLite sidecar files for the same name during the operation.
+Both operations run in the background with a **Cancel** button. Cancellation is checked between copy chunks and validation steps; an in-flight SQLite call may finish with a short delay. The destination file is not created before a successful publication. After publication the destination directory is synchronized; if the durability confirmation or cleanup fails, the UI reports the already-created snapshot path together with a warning. On Windows the directory-synchronization step is skipped: the platform does not support flushing a directory handle, so durability of the published file rests on the file-level sync performed just before publication. Choose a local directory where no other process creates SQLite sidecar files for the same name during the operation.
 
 Keep the original backup separately; restoring does not change its logical data. External files referenced by plasmid fields are not part of the snapshot (including managed DNA attachments — see the previous section).
 

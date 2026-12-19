@@ -21,7 +21,10 @@ func TestNewStoreSupportsRelativePath(t *testing.T) {
 }
 
 func TestNewStoreSupportsSpecialCharactersInPath(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "plasmids with ? and #.db")
+	// '?' is not representable in Windows file names, so the path uses the
+	// other URI-hostile characters; '?' escaping is covered by the
+	// escapeSQLiteURIPath tests.
+	path := filepath.Join(t.TempDir(), "plasmids with # and space.db")
 	st, err := NewStore(path)
 	if err != nil {
 		t.Fatalf("NewStore(%q) error = %v", path, err)

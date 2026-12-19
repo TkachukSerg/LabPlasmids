@@ -1,0 +1,427 @@
+# Native Windows x64 test and release build workflow.
+#
+# Pushes to main and pull requests compile the repository and run the full
+# native Windows test suite (go test -count=1 ./...) with zero tolerated
+# failures, so a release tag is only ever cut from code proven on Windows.
+#
+# Dispatching with an immutable release tag (default v0.2.1) instead checks
+# that tag out into source/, compiles only that tagged public source on a
+# GitHub-hosted Windows x64 runner with the MSYS2 UCRT64 GCC toolchain
+# (required for the CGO/Fyne build), verifies the resulting 64-bit PE
+# executable and its DLL imports, packages the executable together with the
+# application LICENSE, a licenses/ folder with the verbatim license and
+# notice files of every linked module (Go standard library, the nested GLFW
+# license, and Fyne's embedded font licenses included), run instructions,
+# and the optional fictional demo database, then uploads
+# lab-plasmids-<version>-windows-amd64.zip and SHA256SUMS-windows-amd64 as
+# workflow artifacts.
+#
+# This workflow never creates or updates a GitHub release; publishing the
+# uploaded artifacts is a separate manual step.
+#
+# The workflow definition lives on the default branch and may be newer than
+# the tag it builds; all packaging logic is inline here so nothing depends
+# on helper scripts existing in the (possibly older) tagged tree. Only the
+# tagged public source under source/ is compiled; no other files are read.
+#
+# Signing policy: the executable is not code signed. The run instructions
+# explain the Windows SmartScreen flow.
+name: Windows x64 test and release build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Immutable release tag to build (semver, e.g. v0.2.1)
+        required: false
+        default: v0.2.1
+        type: string
+
+permissions:
+  contents: read
+
+# The release version reaches shell steps only through environment
+# variables, never through ${{ ... }} interpolation inside run scripts.
+env:
+  RELEASE_VERSION: ${{ inputs.version || 'v0.2.1' }}
+
+jobs:
+  windows-amd64:
+    name: Windows x64 test and release build
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - name: Validate release version and derive package names
+        # Only dispatch builds and packages a release; pushes and pull
+        # requests stop after the native test suite below.
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$RELEASE_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Invalid release version '${RELEASE_VERSION}'; expected an immutable semver tag like v0.2.1"
+            exit 1
+          fi
+          if ! git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${RELEASE_VERSION}" >/dev/null; then
+            echo "::error::Tag ${RELEASE_VERSION} does not exist in ${GITHUB_REPOSITORY}"
+            exit 1
+          fi
+          # RUNNER_TEMP is a Windows path; convert it once to the POSIX
+          # form used by the bash steps below.
+          temp_root="$(cygpath -u "${RUNNER_TEMP}")"
+          {
+            echo "TEMP_ROOT=${temp_root}"
+            echo "STAGE_DIR=${temp_root}/stage/lab-plasmids-${RELEASE_VERSION}-windows-amd64"
+            echo "ZIP_NAME=lab-plasmids-${RELEASE_VERSION}-windows-amd64.zip"
+            echo "SUMS_NAME=SHA256SUMS-windows-amd64"
+          } >> "$GITHUB_ENV"
+          echo "Building immutable release ${RELEASE_VERSION}"
+
+      - name: Disable line ending conversion
+        # MSYS2 tooling misbehaves on CRLF-converted files; the documented
+        # workaround is to disable auto conversion before actions/checkout
+        # (see https://github.com/msys2/setup-msys2).
+        shell: pwsh
+        run: git config --global core.autocrlf input
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          # Dispatch builds the immutable tag; pushes and pull requests
+          # build the event's own checkout.
+          ref: ${{ github.event_name == 'workflow_dispatch' && env.RELEASE_VERSION || github.ref }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: source/go.mod
+          cache-dependency-path: source/go.sum
+
+      - name: Set up MSYS2 UCRT64 toolchain
+        uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            zip
+            unzip
+
+      - name: Verify runner, Go target, and toolchain
+        shell: bash
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MSYS2_LOCATION}" ]; then
+            echo "::error::msys2/setup-msys2 did not report msys2-location"
+            exit 1
+          fi
+          msys2_posix="$(cygpath -u "${MSYS2_LOCATION}")"
+          export PATH="${msys2_posix}/ucrt64/bin:${msys2_posix}/usr/bin:${PATH}"
+          # Make the toolchain visible to all later steps. The runner
+          # appends these Windows-style paths to PATH for every shell.
+          {
+            echo "${MSYS2_LOCATION}\ucrt64\bin"
+            echo "${MSYS2_LOCATION}\usr\bin"
+          } >> "$GITHUB_PATH"
+          test "$(uname -m)" = "x86_64"
+          test "$(go env GOOS)" = "windows"
+          test "$(go env GOARCH)" = "amd64"
+          go version
+          # No "| head" here: under pipefail a closing pipe would make the
+          # tool exit with SIGPIPE and fail the step.
+          gcc --version
+          objdump --version
+          zip -v
+          unzip -v
+          sha256sum --version
+
+      - name: Run native tests
+        # The full suite must pass with zero tolerated failures; any build
+        # failure, panic, or failing test fails the run.
+        shell: bash
+        working-directory: source
+        env:
+          CGO_ENABLED: "1"
+          CC: gcc
+        run: |
+          set -euo pipefail
+          go test -count=1 ./...
+
+      - name: Build binary
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        working-directory: source
+        env:
+          CGO_ENABLED: "1"
+          CC: gcc
+        run: |
+          set -euo pipefail
+          mkdir -p "${TEMP_ROOT}/dist"
+          go build -trimpath -o "${TEMP_ROOT}/dist/lab-plasmids.exe" ./cmd/lab-plasmids
+
+      - name: Verify PE architecture and DLL imports
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="${TEMP_ROOT}/dist/lab-plasmids.exe"
+          # 64-bit check: objdump reports "file format pei-x86-64" for x64
+          # PE files (32-bit images report pei-i386).
+          objdump_out="$(objdump -f "${bin}" 2>&1)"
+          printf '%s\n' "${objdump_out}"
+          case "${objdump_out}" in
+            *pei-x86-64*) ;;
+            *) echo "::error::objdump does not report a 64-bit PE executable (expected 'pei-x86-64')"; exit 1 ;;
+          esac
+          # List every DLL the executable imports at load time. The build
+          # must not depend on any non-system DLL (no MSYS2 runtime DLL, no
+          # MinGW runtime DLL); anything outside the Windows system list
+          # below fails the step instead of shipping a broken archive.
+          dlls="$(objdump -p "${bin}" | sed -n 's/^[[:space:]]*DLL Name:[[:space:]]*//p' | sort -u)"
+          if [ -z "${dlls}" ]; then
+            echo "::error::objdump reported no DLL imports for ${bin}"
+            exit 1
+          fi
+          printf 'Imported DLLs:\n%s\n' "${dlls}"
+          unexpected=""
+          while IFS= read -r dll; do
+            [ -n "${dll}" ] || continue
+            lower="$(printf '%s' "${dll}" | tr '[:upper:]' '[:lower:]')"
+            # Windows API set stubs (api-ms-win-*.dll, ext-ms-win-*.dll)
+            # resolve to system components and are always allowed.
+            case "${lower}" in
+              api-ms-win-*|ext-ms-win-*) continue ;;
+            esac
+            name="${lower%.dll}"
+            case "${name}" in
+              kernel32|kernelbase|ntdll|user32|gdi32|gdiplus|winspool|comdlg32|advapi32|shell32|shlwapi|ole32|oleaut32|uuid|ws2_32|mswsock|winmm|imm32|msimg32|uxtheme|dwmapi|setupapi|version|userenv|bcrypt|crypt32|iphlpapi|psapi|oleacc|cfgmgr32|wintrust|coml2|opengl32|msvcrt|ucrtbase) continue ;;
+            esac
+            unexpected="${unexpected}${dll}"$'\n'
+          done <<< "${dlls}"
+          if [ -n "${unexpected}" ]; then
+            echo "::error::The executable imports non-system DLLs; they are not packaged with the archive:"
+            printf '%s' "${unexpected}"
+            exit 1
+          fi
+
+      - name: Stage package contents
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${STAGE_DIR}/demo"
+          cp "${TEMP_ROOT}/dist/lab-plasmids.exe" "${STAGE_DIR}/lab-plasmids.exe"
+          cp "${GITHUB_WORKSPACE}/source/LICENSE" "${STAGE_DIR}/LICENSE"
+          cp "${GITHUB_WORKSPACE}/source/examples/lab-plasmids-demo.db" "${STAGE_DIR}/demo/lab-plasmids-demo.db"
+          ls -l "${STAGE_DIR}"
+
+      - name: Collect third-party license files
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        working-directory: source
+        env:
+          CGO_ENABLED: "1"
+          CC: gcc
+        run: |
+          set -euo pipefail
+          lic="${STAGE_DIR}/licenses"
+          mkdir -p "${lic}/go-standard-library"
+          gorooot="$(cygpath -u "$(go env GOROOT)")"
+          cp "${gorooot}/LICENSE" "${gorooot}/PATENTS" "${lic}/go-standard-library/"
+          # Every Go module linked into the binary on this platform (CGO
+          # build): copy its license/notice files verbatim under
+          # licenses/<module-path>/ with the module's own file names. The
+          # main module itself is skipped; the application's LICENSE is
+          # packaged separately at the archive root.
+          mods="${TEMP_ROOT}/deps-modules.txt"
+          go list -deps -f '{{with .Module}}{{.Path}}|{{.Version}}|{{.Dir}}{{println}}{{end}}' ./cmd/lab-plasmids | sort -u > "${mods}"
+          srcdir="$(go list -m -f '{{.Dir}}')"
+          while IFS='|' read -r mpath mver mdir; do
+            [ -n "${mdir}" ] || continue
+            if [ "${mdir}" = "${srcdir}" ]; then
+              continue
+            fi
+            # go list reports Windows paths on this runner; convert each
+            # module directory to the POSIX form used by find and cp.
+            mdir_posix="$(cygpath -u "${mdir}")"
+            dest="${lic}/${mpath}"
+            mkdir -p "${dest}"
+            find "${mdir_posix}" -maxdepth 1 -type f \
+              \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' \
+                 -o -iname 'PATENTS*' -o -iname 'COPYRIGHT*' \) \
+              -exec cp {} "${dest}/" \;
+            if [ -z "$(ls -A "${dest}")" ]; then
+              rmdir "${dest}"
+              echo "::warning::No top-level license or notice file found for ${mpath}"
+            fi
+          done < "${mods}"
+          # Fyne embeds font files in the binary; ship their license texts
+          # next to the fyne module license under theme-font/, matching the
+          # layout of the other release archives.
+          fyne_dir="$(awk -F'|' '$1 == "fyne.io/fyne/v2" {print $3}' "${mods}")"
+          if [ -z "${fyne_dir}" ]; then
+            echo "::error::fyne.io/fyne/v2 is not among the linked modules"
+            exit 1
+          fi
+          mkdir -p "${lic}/fyne.io/fyne/v2/theme-font"
+          cp "$(cygpath -u "${fyne_dir}")"/theme/font/LICENSE*.txt "${lic}/fyne.io/fyne/v2/theme-font/"
+          # The vendored GLFW C sources carry their own nested license; ship
+          # it next to the go-gl binding license, as in the other releases.
+          glfw_dir="$(awk -F'|' '$1 == "github.com/go-gl/glfw/v3.4/glfw" {print $3}' "${mods}")"
+          if [ -z "${glfw_dir}" ]; then
+            echo "::error::github.com/go-gl/glfw/v3.4/glfw is not among the linked modules"
+            exit 1
+          fi
+          cp "$(cygpath -u "${glfw_dir}")/glfw/LICENSE.md" "${lic}/github.com/go-gl/glfw/v3.4/glfw/LICENSE-upstream.md"
+          find "${lic}" -type f | wc -l
+
+      - name: Write run instructions
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "${STAGE_DIR}/RUN-INSTRUCTIONS.txt" <<INSTRUCTIONS
+          Lab Plasmids ${RELEASE_VERSION} for Windows (x64)
+          Repository: ${GITHUB_REPOSITORY} (built from the immutable tag ${RELEASE_VERSION})
+
+          Contents of this archive
+            lab-plasmids.exe               the application (Windows x64 only)
+            LICENSE                        MIT license of the application code
+            RUN-INSTRUCTIONS.txt           this file
+            licenses/                      verbatim license and notice files
+                                           collected at build time; see
+                                           "Third-party notices" below
+            demo/lab-plasmids-demo.db      optional fictional demo database
+
+          Requirements
+            Windows 10 or later, 64-bit (x64). The executable is not code
+            signed: download the archive only from this project's official
+            GitHub releases page. If Windows SmartScreen appears on first
+            launch, choose "More info" and then "Run anyway".
+
+          Running
+            Double-click "lab-plasmids.exe", or run it from Command Prompt
+            or PowerShell:
+                lab-plasmids.exe --db PATH
+            The executable carries a console subsystem setting (like every
+            plain "go build" output), so a console window opens next to the
+            application window and closes when the application exits.
+            Command line usage:
+                lab-plasmids --db PATH
+            Without --db the application stores its database in
+                %AppData%\lab-plasmids\plasmids.db
+
+          Demo database (optional, fictional)
+            demo/lab-plasmids-demo.db contains ten fully fictional
+            fairy-tale records for a quick look at the interface. It
+            contains no real people, institutions, genes, vectors, DNA
+            sequences, or attachments. To try it without touching a real
+            database, copy it somewhere writable and pass it with --db,
+            for example (PowerShell):
+                Copy-Item demo\lab-plasmids-demo.db \$env:USERPROFILE\Desktop\demo.db
+                .\lab-plasmids.exe --db \$env:USERPROFILE\Desktop\demo.db
+
+          Third-party notices
+            The licenses/ folder holds the notices distributed with the
+            binary, collected verbatim from the build tree:
+              - one subfolder per Go module linked into the binary, with
+                that module's own LICENSE, COPYING, NOTICE, PATENTS, or
+                COPYRIGHT files under licenses/<module-path>/,
+              - licenses/go-standard-library/ with the Go standard library
+                LICENSE and PATENTS files,
+              - licenses/github.com/go-gl/glfw/v3.4/glfw/LICENSE-upstream.md,
+                the nested GLFW license for the vendored GLFW C sources
+                compiled into the binary,
+              - licenses/fyne.io/fyne/v2/theme-font/ with the license texts
+                for the font files Fyne embeds in the binary: Noto Sans and
+                Inter under the SIL Open Font License, DejaVu Sans Mono
+                Powerline under the Bitstream Vera/DejaVu license, and the
+                Adobe EmojiOne Color font under the MIT license.
+            The application code itself is MIT licensed (LICENSE). The
+            decorative artwork shown in the Help -> About dialog
+            ("Glowing DNA Treasure Chest.png") is not covered by the MIT
+            license of the application code; per the repository README it
+            remains subject to the terms of its copyright holder.
+
+          External DNA viewer (not bundled)
+            DNA attachment files open in the separate read-only viewer
+            PlasmidViewer_3, which is not part of this archive and is not
+            installed by it. Build it separately from
+            https://github.com/TkachukSerg/PlasmidViewer_3 if needed.
+
+          Verifying the download
+            In the directory containing the zip archive and the checksum
+            file:
+              PowerShell (compare case-insensitively; Get-FileHash prints
+              uppercase hashes):
+                Get-FileHash -Algorithm SHA256 ${ZIP_NAME}
+              Git Bash or an MSYS2 shell:
+                sha256sum -c ${SUMS_NAME}
+          INSTRUCTIONS
+          cat "${STAGE_DIR}/RUN-INSTRUCTIONS.txt"
+
+      - name: Create zip archive
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage_parent="$(dirname "${STAGE_DIR}")"
+          stage_name="$(basename "${STAGE_DIR}")"
+          cd "${stage_parent}"
+          rm -f "${TEMP_ROOT}/${ZIP_NAME}"
+          zip -r -X "${TEMP_ROOT}/${ZIP_NAME}" "${stage_name}"
+          test -s "${TEMP_ROOT}/${ZIP_NAME}"
+          ls -l "${TEMP_ROOT}/${ZIP_NAME}"
+
+      - name: Smoke test packaged --help
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Extract the archive and run the packaged executable, so the
+          # smoke test proves the shipped zip works, not just the staged
+          # copy.
+          verify_dir="$(mktemp -d)"
+          unzip -q "${TEMP_ROOT}/${ZIP_NAME}" -d "${verify_dir}"
+          bin="${verify_dir}/$(basename "${STAGE_DIR}")/lab-plasmids.exe"
+          test -f "${bin}"
+          smoke_home="$(mktemp -d)"
+          help_out="$(APPDATA="$(cygpath -w "${smoke_home}")" "${bin}" --help)"
+          printf '%s\n' "${help_out}"
+          printf '%s\n' "${help_out}" | grep -q 'Usage: lab-plasmids'
+          printf '%s\n' "${help_out}" | grep -q -- '--db'
+          # --help must not create the default database directory. On
+          # Windows os.UserConfigDir resolves under %AppData%, which the
+          # smoke test redirects into the temporary directory.
+          test ! -e "${smoke_home}/lab-plasmids"
+          rm -rf "${smoke_home}" "${verify_dir}"
+
+      - name: Create checksums file
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${TEMP_ROOT}"
+          rm -f "${SUMS_NAME}"
+          sha256sum "${ZIP_NAME}" > "${SUMS_NAME}"
+          cat "${SUMS_NAME}"
+          ls -l "${TEMP_ROOT}/${ZIP_NAME}" "${TEMP_ROOT}/${SUMS_NAME}"
+
+      - name: Upload release artifacts
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab-plasmids-${{ env.RELEASE_VERSION }}-windows-amd64
+          path: |
+            ${{ runner.temp }}/${{ env.ZIP_NAME }}
+            ${{ runner.temp }}/${{ env.SUMS_NAME }}
+          if-no-files-found: error

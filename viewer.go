@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -15,6 +16,17 @@ import (
 // viewerBinaryName is the executable name of the external PlasmidViewer_3
 // application (built from its own repository with `go build ./cmd/plasmidviewer`).
 const viewerBinaryName = "plasmidviewer"
+
+// viewerBinaryFileName is the file name to look for: Windows executables
+// carry the .exe extension, and both the sibling lookup and exec.LookPath
+// need it spelled out (on Windows LookPath only matches names whose
+// extension is listed in PATHEXT).
+func viewerBinaryFileName() string {
+	if runtime.GOOS == "windows" {
+		return viewerBinaryName + ".exe"
+	}
+	return viewerBinaryName
+}
 
 // viewerEnvVar optionally points at an explicit plasmidviewer executable.
 const viewerEnvVar = "LAB_PLASMIDS_VIEWER"
@@ -177,9 +189,12 @@ func (v *dnaViewer) busy() bool {
 	return v.running
 }
 
-// resolveViewerBinary finds the plasmidviewer executable: the explicit
-// LAB_PLASMIDS_VIEWER path first, then a binary next to the application, then
-// PATH. Each candidate must be an existing regular executable file.
+// resolveViewerBinary finds the viewer executable: the explicit
+// LAB_PLASMIDS_VIEWER path first, then a binary next to the application
+// (viewerBinaryFileName: plasmidviewer.exe on Windows), then PATH. The
+// working directory is deliberately never searched: a binary planted there
+// would be an executable hijacking vector. Each candidate must be an
+// existing regular file this platform can execute.
 func resolveViewerBinary(envValue, selfExecutable string, lookPath func(string) (string, error)) (string, error) {
 	if p := strings.TrimSpace(envValue); p != "" {
 		if isViewerExecutable(p) {
@@ -188,14 +203,14 @@ func resolveViewerBinary(envValue, selfExecutable string, lookPath func(string) 
 		return "", fmt.Errorf("%s points to %q, which is not an executable file", viewerEnvVar, p)
 	}
 	if selfExecutable != "" {
-		if candidate := filepath.Join(filepath.Dir(selfExecutable), viewerBinaryName); isViewerExecutable(candidate) {
+		if candidate := filepath.Join(filepath.Dir(selfExecutable), viewerBinaryFileName()); isViewerExecutable(candidate) {
 			return candidate, nil
 		}
 	}
-	if p, err := lookPath(viewerBinaryName); err == nil && p != "" {
+	if p, err := lookPath(viewerBinaryFileName()); err == nil && p != "" {
 		return p, nil
 	}
-	return "", fmt.Errorf("DNA viewer (%s) not found: build PlasmidViewer_3 with `go build ./cmd/plasmidviewer`, put the binary next to this app or on PATH, or set %s to its full path", viewerBinaryName, viewerEnvVar)
+	return "", fmt.Errorf("DNA viewer (%s) not found: build PlasmidViewer_3 with `go build ./cmd/plasmidviewer`, put the binary next to this app or on PATH, or set %s to its full path", viewerBinaryFileName(), viewerEnvVar)
 }
 
 func isViewerExecutable(p string) bool {
@@ -203,5 +218,15 @@ func isViewerExecutable(p string) bool {
 	if err != nil {
 		return false
 	}
-	return st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0
+	if !st.Mode().IsRegular() {
+		return false
+	}
+	// Windows file modes carry no execute bits: every regular file reports
+	// the same permissions, so executability there is decided by the program
+	// loader at process start, not by the mode. Any regular file qualifies;
+	// a wrong target fails the launch with a clear error instead.
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return st.Mode().Perm()&0o111 != 0
 }

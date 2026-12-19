@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"modernc.org/sqlite"
@@ -122,7 +123,17 @@ func createSnapshot(ctx context.Context, source *sql.DB, destination string) (er
 	return nil
 }
 
+// syncSnapshotDirectory flushes the directory entry that names a published
+// file, so the publication survives a crash. Windows has no supported way
+// to flush a directory: FlushFileBuffers on a directory handle fails, so on
+// Windows this step is a deliberate, documented no-op and durability rests
+// on the file-level Sync performed before publication. On every other
+// platform the directory is opened, synced, and closed, and genuine errors
+// are reported.
 func syncSnapshotDirectory(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	dir, err := os.Open(path)
 	if err != nil {
 		return err

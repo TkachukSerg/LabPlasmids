@@ -84,12 +84,28 @@ func sqliteFileDSN(dbPath string) string {
 	return "file:" + escapeSQLiteURIPath(dbPath) + "?" + values.Encode()
 }
 
+// escapeSQLiteURIPath percent-escapes a native filesystem path for use in a
+// SQLite "file:" URI. Each path segment is escaped with url.PathEscape,
+// which encodes spaces, non-ASCII bytes, and the characters SQLite's URI
+// parser treats specially ("?", "#", "%"), while keeping "/" literal so the
+// path structure survives. Platform separators are normalized to "/" first,
+// so Windows paths (C:\dir\file.db) escape segment by segment and the drive
+// letter stays intact; on other platforms ToSlash is a no-op and a
+// backslash remains a literal filename character, escaped as %5C. A UNC
+// path begins with two separators, which SQLite would read as an invalid
+// URI authority after "file:"; those two are escaped to %2F so the whole
+// UNC path stays in the filename portion and decodes back intact.
 func escapeSQLiteURIPath(path string) string {
-	parts := strings.Split(path, "/")
+	slashPath := filepath.ToSlash(path)
+	parts := strings.Split(slashPath, "/")
 	for i, part := range parts {
 		parts[i] = url.PathEscape(part)
 	}
-	return strings.Join(parts, "/")
+	escaped := strings.Join(parts, "/")
+	if strings.HasPrefix(slashPath, "//") {
+		escaped = "%2F%2F" + strings.TrimPrefix(escaped, "//")
+	}
+	return escaped
 }
 
 func (s *Store) Close() error { return s.db.Close() }
